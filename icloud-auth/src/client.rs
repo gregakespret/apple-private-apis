@@ -542,7 +542,11 @@ fn security_code_error(body: &str) -> Error {
         if code == "-21669" {
             return None;
         }
-        let text = e.get("message").or(e.get("title")).and_then(|t| t.as_str()).unwrap_or("").trim();
+        // An empty or missing message falls back to the title, then to fixed text: the error's
+        // text is shown to the user, and a blank one would read as " (-38607)".
+        let text = ["message", "title"].iter()
+            .find_map(|k| e.get(*k)?.as_str().map(str::trim).filter(|t| !t.is_empty()))
+            .unwrap_or("Apple refused this sign-in");
         Some(Error::AuthSrpWithMessage(code.parse().ok()?, text.replace(|c: char| c.is_control(), " ")))
     });
     other_reason.unwrap_or(Error::Bad2faCode)
@@ -636,6 +640,15 @@ mod security_code_error_tests {
     fn the_other_reason_wins_over_a_wrong_code_beside_it() {
         let body = r#"{"serviceErrors":[{"code":"-21669","title":"Incorrect Verification Code"},{"code":"-20209","title":"Locked"}]}"#;
         assert!(matches!(security_code_error(body), Error::AuthSrpWithMessage(-20209, ref t) if t == "Locked"));
+    }
+
+    // The text reaches the user, so a blank message must not leave it reading " (-20209)".
+    #[test]
+    fn a_blank_message_falls_back_to_the_title_then_fixed_text() {
+        let titled = r#"{"serviceErrors":[{"code":"-20209","message":" ","title":"Locked"}]}"#;
+        assert_eq!(security_code_error(titled).to_string(), "Locked (-20209)");
+        let bare = r#"{"serviceErrors":[{"code":"-20209"}]}"#;
+        assert_eq!(security_code_error(bare).to_string(), "Apple refused this sign-in (-20209)");
     }
 
     // -21669 is the one verdict on the code: retypable while Apple takes more, final once it stops.
