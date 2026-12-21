@@ -527,6 +527,31 @@ fn code_can_be_retyped(body: &str) -> bool {
     wrong_code && security_code_stops(&v).is_empty()
 }
 
+/// The error for a refused `POST /auth/verify/phone/securitycode`. Only -21669 is Apple's verdict
+/// on the code itself, so only it becomes `IncorrectCode` (retypable) or `Bad2faCode` (final).
+/// Any other reason Apple names (-38607, where Apple refuses the sign-in device for a developer
+/// account; -20209, a locked account) passes on with its code, as `AuthSrpWithMessage` does for
+/// the other auth steps: reporting it as a wrong code sent users to retype a code that was right.
+fn security_code_error(body: &str) -> Error {
+    if code_can_be_retyped(body) {
+        return Error::IncorrectCode;
+    }
+    let reply = serde_json::from_str::<serde_json::Value>(body).ok();
+    let other_reason = reply.as_ref().and_then(service_errors).into_iter().flatten().find_map(|e| {
+        let code = e.get("code")?.as_str()?.trim();
+        if code == "-21669" {
+            return None;
+        }
+        // An empty or missing message falls back to the title, then to fixed text: the error's
+        // text is shown to the user, and a blank one would read as " (-38607)".
+        let text = ["message", "title"].iter()
+            .find_map(|k| e.get(*k)?.as_str().map(str::trim).filter(|t| !t.is_empty()))
+            .unwrap_or("Apple refused this sign-in");
+        Some(Error::AuthSrpWithMessage(code.parse().ok()?, text.replace(|c: char| c.is_control(), " ")))
+    });
+    other_reason.unwrap_or(Error::Bad2faCode)
+}
+
 #[cfg(test)]
 mod code_can_be_retyped_tests {
     use super::*;
@@ -592,6 +617,55 @@ mod code_can_be_retyped_tests {
     fn reads_the_snake_case_spelling() {
         let body = r#"{"service_errors":[{"code":"-21669"}],"securityCode":{"securityCodeLocked":false}}"#;
         assert!(code_can_be_retyped(body));
+    }
+}
+
+#[cfg(test)]
+mod security_code_error_tests {
+    use super::*;
+
+    // The refusal behind a customer's "Bad 2fa code" on every attempt: HTTP 500 with -38607,
+    // which is Apple refusing the device, not the code. Reported as a wrong code, it sent them to
+    // retype codes that were right, fourteen times. Shape as logged in production.
+    #[test]
+    fn a_refusal_that_is_not_about_the_code_keeps_apples_code() {
+        let body = r#"{"securityCode":{"code":"000000","securityCodeLocked":false},"serviceErrors":[{"code":"-38607","title":"Verification Failed","message":"This device is already associated with other accounts in the Apple Developer Program."}]}"#;
+        let e = security_code_error(body);
+        assert!(matches!(e, Error::AuthSrpWithMessage(-38607, _)), "{e:?}");
+        assert_eq!(e.to_string(), "This device is already associated with other accounts in the Apple Developer Program. (-38607)");
+    }
+
+    // A lock beside a wrong code is the lock: no code gets past it, so it is not `Bad2faCode`.
+    #[test]
+    fn the_other_reason_wins_over_a_wrong_code_beside_it() {
+        let body = r#"{"serviceErrors":[{"code":"-21669","title":"Incorrect Verification Code"},{"code":"-20209","title":"Locked"}]}"#;
+        assert!(matches!(security_code_error(body), Error::AuthSrpWithMessage(-20209, ref t) if t == "Locked"));
+    }
+
+    // The text reaches the user, so a blank message must not leave it reading " (-20209)".
+    #[test]
+    fn a_blank_message_falls_back_to_the_title_then_fixed_text() {
+        let titled = r#"{"serviceErrors":[{"code":"-20209","message":" ","title":"Locked"}]}"#;
+        assert_eq!(security_code_error(titled).to_string(), "Locked (-20209)");
+        let bare = r#"{"serviceErrors":[{"code":"-20209"}]}"#;
+        assert_eq!(security_code_error(bare).to_string(), "Apple refused this sign-in (-20209)");
+    }
+
+    // -21669 is the one verdict on the code: retypable while Apple takes more, final once it stops.
+    #[test]
+    fn a_wrong_code_is_still_a_wrong_code() {
+        let open = r#"{"serviceErrors":[{"code":"-21669"}],"securityCode":{"securityCodeLocked":false}}"#;
+        assert!(matches!(security_code_error(open), Error::IncorrectCode));
+        let stopped = r#"{"serviceErrors":[{"code":"-21669"}],"securityCode":{"securityCodeLocked":true}}"#;
+        assert!(matches!(security_code_error(stopped), Error::Bad2faCode));
+    }
+
+    // With no reason to pass on (an outage page, an empty list), nothing better than before is known.
+    #[test]
+    fn no_named_reason_stays_bad_2fa_code() {
+        for body in ["<html>Bad Gateway</html>", "", r#"{"serviceErrors":[]}"#, r#"{"serviceErrors":[{"code":"oops"}]}"#] {
+            assert!(matches!(security_code_error(body), Error::Bad2faCode), "{body}");
+        }
     }
 }
 
@@ -1565,7 +1639,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             let status = res.status().as_u16();
             let body = res.text().await?;
             error!("Security code failed: {}", apple_error_summary(status, &body));
-            return Err(if code_can_be_retyped(&body) { Error::IncorrectCode } else { Error::Bad2faCode });
+            return Err(security_code_error(&body));
         }
 
         self.tokens = res.headers().get_all("X-Apple-GS-Token").iter().chain(res.headers().get_all("X-Apple-HB-Token").iter()).map(|header| {
