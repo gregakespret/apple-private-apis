@@ -529,8 +529,8 @@ mod sms_send_receipt_tests {
     /// with made-up values. It holds what must never reach a log: the masked numbers and a
     /// recovery URL with the account's email in it.
     fn accepted_send() -> String {
-        let phone = json!({"numberWithDialCode": "+386 •• ••• ••75", "obfuscatedNumber": "•• ••• ••75",
-                           "lastTwoDigits": "75", "pushMode": "sms", "id": 5});
+        let phone = json!({"numberWithDialCode": "+44 ••••• ••••58", "obfuscatedNumber": "••••• ••••58",
+                           "lastTwoDigits": "58", "pushMode": "sms", "id": 4});
         json!({
             "trustedPhoneNumbers": [phone], "phoneNumber": phone, "trustedPhoneNumber": phone,
             "securityCode": {"length": 6, "tooManyCodesSent": false, "tooManyCodesValidated": false,
@@ -541,7 +541,7 @@ mod sms_send_receipt_tests {
     }
 
     // The bug this exists for: an accepted send's reply was dropped unread, so when a user said no
-    // text came (user 616, three accepted sends) nothing showed whether Apple had held them back.
+    // text came (three accepted sends) nothing showed whether Apple had held them back.
     #[test]
     fn keeps_apples_flags_from_an_accepted_send() {
         let r = SmsSendReceipt::from_reply(200, &accepted_send());
@@ -571,7 +571,7 @@ mod sms_send_receipt_tests {
         let mut v: serde_json::Value = serde_json::from_str(&accepted_send()).unwrap();
         v["mode"] = json!("jane.doe@example.com");
         let shown = format!("{:?}", SmsSendReceipt::from_reply(200, &v.to_string()));
-        assert!(!shown.contains("75") && !shown.contains("386") && !shown.contains('@') && !shown.contains("%40"), "{shown}");
+        assert!(!shown.contains("58") && !shown.contains("44") && !shown.contains('@') && !shown.contains("%40"), "{shown}");
     }
 
     // The dial code lets non-delivery be grouped by country; the rest of the number must not
@@ -579,12 +579,12 @@ mod sms_send_receipt_tests {
     #[test]
     fn a_phones_dial_code_is_the_prefix_only() {
         let phone = |n: &str| TrustedPhoneNumber {
-            number_with_dial_code: n.to_string(), last_two_digits: "75".to_string(), push_mode: "sms".to_string(), id: 5,
+            number_with_dial_code: n.to_string(), last_two_digits: "58".to_string(), push_mode: "sms".to_string(), id: 4,
         };
-        assert_eq!(phone("+386 •• ••• ••75").dial_code(), Some("+386"));
+        assert_eq!(phone("+44 ••••• ••••58").dial_code(), Some("+44"));
         assert_eq!(phone("+1 (•••) •••-••12").dial_code(), Some("+1"));
         // An unmasked or unexpected shape gives no prefix, never a run of the number's digits.
-        for n in ["+38640123475", "386 •• ••• ••75", "+ 1 ••12", ""] {
+        for n in ["+447700900458", "44 ••••• ••••58", "+ 1 ••12", ""] {
             assert_eq!(phone(n).dial_code(), None, "{n}");
         }
     }
