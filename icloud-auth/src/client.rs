@@ -406,7 +406,7 @@ fn sms_send_error(status: u16, body: &str) -> Error {
     });
     Error::SmsSendFailed {
         status,
-        code: first.and_then(|e| e.get("code")?.as_str()?.trim().parse().ok()),
+        code: first.and_then(|e| e.get("code")).and_then(|c| c.as_i64().or_else(|| c.as_str()?.trim().parse().ok())),
         message: apple_message
             .unwrap_or_else(|| "Apple would not send the verification code to your phone".to_string()),
     }
@@ -461,6 +461,20 @@ impl SmsSendReceipt {
             flags: ["tooManyCodesSent", a, b, c].map(|flag| (flag, security_code_flag(&v, flag))),
         }
     }
+}
+
+/// The most a sign-in waits for the body of an accepted send, which only the receipt needs.
+const RECEIPT_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The receipt of an accepted send. A body that fails or takes longer than `within` leaves the
+/// receipt's fields unknown.
+async fn read_send_receipt(res: Response, within: Duration) -> SmsSendReceipt {
+    let status = res.status().as_u16();
+    let body = match tokio::time::timeout(within, res.text()).await {
+        Ok(Ok(body)) => body,
+        _ => String::new(),
+    };
+    SmsSendReceipt::from_reply(status, &body)
 }
 
 /// What a failed 2FA request may log about Apple's reply: the status, each `serviceErrors`
@@ -522,6 +536,8 @@ mod sms_send_error_tests {
         };
         let refused = r#"{"serviceErrors":[{"code":"-28248","title":"Verification Failed","message":"Verification codes can’t be sent to this phone number at this time. Please try again later."}]}"#;
         assert_eq!(code(500, refused), Some(-28248));
+        // The log prints a string and a number alike, so it cannot say which one Apple sends.
+        assert_eq!(code(500, r#"{"serviceErrors":[{"code":-28248}]}"#), Some(-28248));
         // Kept without a message too: the text falls back, the reason must not.
         assert_eq!(code(500, r#"{"serviceErrors":[{"code":"-28248"}]}"#), Some(-28248));
         for body in ["<html>Bad Gateway</html>", "", r#"{"serviceErrors":[]}"#, r#"{"serviceErrors":[{"code":"oops"}]}"#] {
@@ -572,6 +588,29 @@ mod sms_send_receipt_tests {
             ("tooManyCodesSent", Some(false)), ("tooManyCodesValidated", Some(false)),
             ("securityCodeLocked", Some(false)), ("securityCodeCooldown", Some(true)),
         ]);
+    }
+
+    // Apple has already sent the text when its headers arrive. A body that stalls after them must
+    // cost only the log's flags: waiting on it leaves the user with a code and no prompt for it.
+    #[tokio::test]
+    async fn a_stalled_reply_body_does_not_hold_up_the_code_prompt() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Holds the connection open, body unsent, until the test is done with it.
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0; 1024]).unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{").unwrap();
+            let _ = wait.recv();
+        });
+        let res = Client::builder().no_proxy().build().unwrap().get(url).send().await.unwrap();
+        let read = read_send_receipt(res, Duration::from_millis(100));
+        let receipt = tokio::time::timeout(Duration::from_secs(5), read).await;
+        drop(done);
+        server.join().unwrap();
+        assert_eq!(receipt.expect("waited on the stalled body"), SmsSendReceipt::from_reply(200, ""));
     }
 
     // A flag Apple left out is not one it set to false; logging false would claim a reply we
@@ -1648,7 +1687,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             error!("send_sms_2fa_to_devices(phone_id={}) failed: {}", phone_id, apple_error_summary(status.as_u16(), &body));
             return Err(sms_send_error(status.as_u16(), &body));
         }
-        let receipt = SmsSendReceipt::from_reply(res.status().as_u16(), &res.text().await.unwrap_or_default());
+        let receipt = read_send_receipt(res, RECEIPT_BODY_TIMEOUT).await;
 
         return Ok((LoginState::NeedsSMS2FAVerification(body), receipt));
     }
