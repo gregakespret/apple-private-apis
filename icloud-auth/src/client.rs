@@ -181,6 +181,21 @@ pub struct TrustedPhoneNumber {
     pub id: u32
 }
 
+impl TrustedPhoneNumber {
+    /// The country dial code before the masked rest of the number ("+386" of
+    /// "+386 •• ••• ••75"), `None` for any other shape, so no further digit of the number leaks.
+    pub fn dial_code(&self) -> Option<&str> {
+        let (code, _) = self.number_with_dial_code.split_once(' ')?;
+        let digits = code.strip_prefix('+')?;
+        (!digits.is_empty() && digits.len() <= 4 && digits.bytes().all(|b| b.is_ascii_digit())).then_some(code)
+    }
+
+    /// `push_mode` when it is a plain word (`sms`, `voice`), so it can be logged.
+    pub fn push_mode_word(&self) -> Option<&str> {
+        plain_word(&self.push_mode)
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthenticationExtras {
@@ -198,6 +213,9 @@ pub struct AuthenticationExtras {
     pub repair_phone_number_web_url: Option<String>,
     #[serde(skip)]
     pub new_state: Option<LoginState>,
+    /// What the 201 that set `new_state` said about the text Apple sent.
+    #[serde(skip)]
+    pub sent_receipt: Option<SmsSendReceipt>,
 }
 
 /// The id of Apple's default phone, or `None` when it has none we can read. Only the id is used, so
@@ -380,13 +398,15 @@ fn service_errors(v: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
 /// same shape is unconfirmed until the error log below captures a real refusal; any other body
 /// gets fixed text that still names the step, never the generic "could not reach Apple".
 fn sms_send_error(status: u16, body: &str) -> Error {
-    let apple_message = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| {
-        let first = service_errors(&v)?.first()?;
-        let text = first.get("message").or(first.get("title"))?.as_str()?.trim();
+    let reply = serde_json::from_str::<serde_json::Value>(body).ok();
+    let first = reply.as_ref().and_then(service_errors).and_then(|errors| errors.first());
+    let apple_message = first.and_then(|e| {
+        let text = e.get("message").or(e.get("title"))?.as_str()?.trim();
         (!text.is_empty()).then(|| text.to_string())
     });
     Error::SmsSendFailed {
         status,
+        code: first.and_then(|e| e.get("code")).and_then(|c| c.as_i64().or_else(|| c.as_str()?.trim().parse().ok())),
         message: apple_message
             .unwrap_or_else(|| "Apple would not send the verification code to your phone".to_string()),
     }
@@ -398,10 +418,63 @@ const SECURITY_CODE_STOP_FLAGS: [&str; 3] = ["tooManyCodesValidated", "securityC
 /// The stop flags Apple set in a reply. They are booleans, so naming them logs nothing typed or
 /// account-bound.
 fn security_code_stops(v: &serde_json::Value) -> Vec<&'static str> {
-    let security_code = v.get("securityCode");
-    SECURITY_CODE_STOP_FLAGS.into_iter()
-        .filter(|flag| security_code.and_then(|s| s.get(flag)).and_then(|f| f.as_bool()).unwrap_or(false))
-        .collect()
+    SECURITY_CODE_STOP_FLAGS.into_iter().filter(|flag| security_code_flag(v, flag).unwrap_or(false)).collect()
+}
+
+/// One `securityCode` flag of a reply, `None` when Apple did not send it.
+fn security_code_flag(v: &serde_json::Value, flag: &str) -> Option<bool> {
+    v.get("securityCode")?.get(flag)?.as_bool()
+}
+
+/// `s` when it is a plain word (Apple's enums: `sms`, `voice`), else `None`. Only such words
+/// reach a log, so a field that one day holds a number or an email logs nothing.
+fn plain_word(s: &str) -> Option<&str> {
+    (!s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_')).then_some(s)
+}
+
+/// What Apple's reply to a text says about it: an accepted `PUT /auth/verify/phone`, or the 201
+/// from `GET /auth` when Apple texted on its own. Only named enums and booleans, never the reply:
+/// it holds the masked numbers and recovery URLs with the account's email in them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmsSendReceipt {
+    pub status: u16,
+    /// The reply's `mode` (`sms`), `None` when absent or not a plain word.
+    pub mode: Option<String>,
+    /// `trustedPhoneNumber.pushMode`, how Apple says it delivers the code.
+    pub push_mode: Option<String>,
+    /// `securityCode.length`, the digits the code has.
+    pub code_length: Option<u64>,
+    /// `tooManyCodesSent` and each of `SECURITY_CODE_STOP_FLAGS`, by name; `None` when absent.
+    pub flags: [(&'static str, Option<bool>); 4],
+}
+
+impl SmsSendReceipt {
+    pub fn from_reply(status: u16, body: &str) -> Self {
+        let v = serde_json::from_str::<serde_json::Value>(body).unwrap_or_default();
+        let word = |v: Option<&serde_json::Value>| v.and_then(|m| m.as_str()).and_then(plain_word).map(str::to_string);
+        let [a, b, c] = SECURITY_CODE_STOP_FLAGS;
+        SmsSendReceipt {
+            status,
+            mode: word(v.get("mode")),
+            push_mode: word(v.get("trustedPhoneNumber").and_then(|p| p.get("pushMode"))),
+            code_length: v.get("securityCode").and_then(|s| s.get("length")).and_then(|l| l.as_u64()),
+            flags: ["tooManyCodesSent", a, b, c].map(|flag| (flag, security_code_flag(&v, flag))),
+        }
+    }
+}
+
+/// The most a sign-in waits for the body of an accepted send, which only the receipt needs.
+const RECEIPT_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The receipt of an accepted send. A body that fails or takes longer than `within` leaves the
+/// receipt's fields unknown.
+async fn read_send_receipt(res: Response, within: Duration) -> SmsSendReceipt {
+    let status = res.status().as_u16();
+    let body = match tokio::time::timeout(within, res.text()).await {
+        Ok(Ok(body)) => body,
+        _ => String::new(),
+    };
+    SmsSendReceipt::from_reply(status, &body)
 }
 
 /// What a failed 2FA request may log about Apple's reply: the status, each `serviceErrors`
@@ -453,6 +526,25 @@ mod sms_send_error_tests {
         assert_eq!(sms_send_error(400, snake).to_string(), "Not allowed");
     }
 
+    // The status alone does not say why Apple refused: production saw -28248 on a 500 for a number
+    // it would not text, and a caller that only had the 500 reported an Apple outage.
+    #[test]
+    fn keeps_apples_code() {
+        let code = |status, body: &str| match sms_send_error(status, body) {
+            Error::SmsSendFailed { code, .. } => code,
+            e => panic!("{e:?}"),
+        };
+        let refused = r#"{"serviceErrors":[{"code":"-28248","title":"Verification Failed","message":"Verification codes can’t be sent to this phone number at this time. Please try again later."}]}"#;
+        assert_eq!(code(500, refused), Some(-28248));
+        // The log prints a string and a number alike, so it cannot say which one Apple sends.
+        assert_eq!(code(500, r#"{"serviceErrors":[{"code":-28248}]}"#), Some(-28248));
+        // Kept without a message too: the text falls back, the reason must not.
+        assert_eq!(code(500, r#"{"serviceErrors":[{"code":"-28248"}]}"#), Some(-28248));
+        for body in ["<html>Bad Gateway</html>", "", r#"{"serviceErrors":[]}"#, r#"{"serviceErrors":[{"code":"oops"}]}"#] {
+            assert_eq!(code(500, body), None, "{body}");
+        }
+    }
+
     // An HTML error page or an empty list still has to say which step failed, not leak the body.
     #[test]
     fn falls_back_to_naming_the_step() {
@@ -461,6 +553,109 @@ mod sms_send_error_tests {
             assert!(matches!(e, Error::SmsSendFailed { status: 502, .. }));
             assert_eq!(e.to_string(), "Apple would not send the verification code to your phone");
         }
+    }
+}
+
+#[cfg(test)]
+mod sms_send_receipt_tests {
+    use super::*;
+
+    /// Apple's reply to an accepted `PUT /auth/verify/phone`, in the shape its 2FA replies take,
+    /// with made-up values. It holds what must never reach a log: the masked numbers and a
+    /// recovery URL with the account's email in it.
+    fn accepted_send() -> String {
+        let phone = json!({"numberWithDialCode": "+44 ••••• ••••58", "obfuscatedNumber": "••••• ••••58",
+                           "lastTwoDigits": "58", "pushMode": "sms", "id": 4});
+        json!({
+            "trustedPhoneNumbers": [phone], "phoneNumber": phone, "trustedPhoneNumber": phone,
+            "securityCode": {"length": 6, "tooManyCodesSent": false, "tooManyCodesValidated": false,
+                             "securityCodeLocked": false, "securityCodeCooldown": true},
+            "mode": "sms", "type": "verification", "authenticationType": "hsa2",
+            "recoveryUrl": "https://iforgot.apple.com/phone/add?prs_account_nm=jane.doe%40example.com",
+        }).to_string()
+    }
+
+    // The bug this exists for: an accepted send's reply was dropped unread, so when a user said no
+    // text came (three accepted sends) nothing showed whether Apple had held them back.
+    #[test]
+    fn keeps_apples_flags_from_an_accepted_send() {
+        let r = SmsSendReceipt::from_reply(200, &accepted_send());
+        assert_eq!(r.status, 200);
+        assert_eq!(r.mode.as_deref(), Some("sms"));
+        assert_eq!(r.push_mode.as_deref(), Some("sms"));
+        assert_eq!(r.code_length, Some(6));
+        assert_eq!(r.flags, [
+            ("tooManyCodesSent", Some(false)), ("tooManyCodesValidated", Some(false)),
+            ("securityCodeLocked", Some(false)), ("securityCodeCooldown", Some(true)),
+        ]);
+    }
+
+    // Apple has already sent the text when its headers arrive. A body that stalls after them must
+    // cost only the log's flags: waiting on it leaves the user with a code and no prompt for it.
+    #[tokio::test]
+    async fn a_stalled_reply_body_does_not_hold_up_the_code_prompt() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        // Holds the connection open, body unsent, until the test is done with it.
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let _ = conn.read(&mut [0; 1024]).unwrap();
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{").unwrap();
+            let _ = wait.recv();
+        });
+        let res = Client::builder().no_proxy().build().unwrap().get(url).send().await.unwrap();
+        let read = read_send_receipt(res, Duration::from_millis(100));
+        let receipt = tokio::time::timeout(Duration::from_secs(5), read).await;
+        drop(done);
+        server.join().unwrap();
+        assert_eq!(receipt.expect("waited on the stalled body"), SmsSendReceipt::from_reply(200, ""));
+    }
+
+    // A flag Apple left out is not one it set to false; logging false would claim a reply we
+    // never saw.
+    #[test]
+    fn an_absent_flag_stays_unknown() {
+        let r = SmsSendReceipt::from_reply(200, "<html>not json</html>");
+        assert_eq!((r.mode, r.push_mode, r.code_length), (None, None, None));
+        assert!(r.flags.iter().all(|(_, v)| v.is_none()));
+    }
+
+    // The receipt is what reaches the log, so it must hold nothing account-bound. A mode that is
+    // not a plain word could be anything, so it is dropped rather than kept.
+    #[test]
+    fn holds_nothing_from_the_reply_beyond_the_named_fields() {
+        let mut v: serde_json::Value = serde_json::from_str(&accepted_send()).unwrap();
+        v["mode"] = json!("jane.doe@example.com");
+        let shown = format!("{:?}", SmsSendReceipt::from_reply(200, &v.to_string()));
+        assert!(!shown.contains("58") && !shown.contains("44") && !shown.contains('@') && !shown.contains("%40"), "{shown}");
+    }
+
+    // The dial code lets non-delivery be grouped by country; the rest of the number must not
+    // come with it.
+    #[test]
+    fn a_phones_dial_code_is_the_prefix_only() {
+        let phone = |n: &str| TrustedPhoneNumber {
+            number_with_dial_code: n.to_string(), last_two_digits: "58".to_string(), push_mode: "sms".to_string(), id: 4,
+        };
+        assert_eq!(phone("+44 ••••• ••••58").dial_code(), Some("+44"));
+        assert_eq!(phone("+1 (•••) •••-••12").dial_code(), Some("+1"));
+        // An unmasked or unexpected shape gives no prefix, never a run of the number's digits.
+        for n in ["+447700900458", "44 ••••• ••••58", "+ 1 ••12", ""] {
+            assert_eq!(phone(n).dial_code(), None, "{n}");
+        }
+    }
+
+    // pushMode says how Apple delivers the code (sms or voice); it is logged per phone, so only a
+    // plain word passes.
+    #[test]
+    fn a_phones_push_mode_is_a_plain_word_or_nothing() {
+        let phone = |m: &str| TrustedPhoneNumber {
+            number_with_dial_code: String::new(), last_two_digits: String::new(), push_mode: m.to_string(), id: 1,
+        };
+        assert_eq!(phone("voice").push_mode_word(), Some("voice"));
+        assert_eq!(phone("+386 40").push_mode_word(), None);
     }
 }
 
@@ -475,6 +670,8 @@ pub struct TfaPrompt<'a> {
     pub phones: &'a [TrustedPhoneNumber],
     /// The phone the code was texted to and why, `None` when no text was sent.
     pub texted: Option<PhoneChoice>,
+    /// What Apple's reply said about that text, `None` when no text was sent.
+    pub receipt: Option<&'a SmsSendReceipt>,
     /// The id of Apple's default phone, whether or not it was listed.
     pub apple_default: Option<u32>,
     /// How many texts this sign-in has sent, counting the one awaited: 1 for the first, one more
@@ -838,6 +1035,8 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         // Why the code now awaited went to its phone. The phone itself is the awaited
         // `VerifyBody`'s, so the prompt cannot name a phone the code is not checked against.
         let mut texted_reason = PhoneReason::LookupFailed;
+        // Apple's reply to that text, replaced only when a new text is sent.
+        let mut receipt: Option<SmsSendReceipt> = None;
         // Texts sent this sign-in, and codes Apple has refused for the one awaited; see `TfaPrompt`.
         let mut texts = 0;
         let mut refused = 0;
@@ -848,7 +1047,8 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                 // LoginState::NeedsDevice2FA => response = _self.send_2fa_to_devices().await?,
                 LoginState::Needs2FAVerification => {
                     let prompt = TfaPrompt {
-                        refused: 0, phones: &[], texted: None, apple_default: None, texts, switch_refused: None,
+                        refused: 0, phones: &[], texted: None, receipt: None, apple_default: None, texts,
+                        switch_refused: None,
                     };
                     response = match tfa_closure(prompt).ok_or(Error::Bad2faCode)? {
                         TfaAnswer::Code(code) => _self.verify_2fa(code).await?,
@@ -874,14 +1074,17 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                     response = match extras {
                         // A 201 from GET /auth means Apple already sent the code; a second send
                         // would invalidate the first code or trip Apple's send limit.
-                        Ok(AuthenticationExtras { new_state: Some(state), .. }) => {
+                        Ok(AuthenticationExtras { new_state: Some(state), sent_receipt, .. }) => {
                             texted_reason = PhoneReason::AppleSent;
+                            receipt = sent_receipt;
                             state
                         }
                         extras => {
                             let choice = sms_phone_id(extras.as_ref())?;
                             texted_reason = choice.reason;
-                            _self.send_sms_2fa_to_devices(choice.id).await?
+                            let (state, sent) = _self.send_sms_2fa_to_devices(choice.id).await?;
+                            receipt = Some(sent);
+                            state
                         }
                     };
                     texts += 1;
@@ -891,6 +1094,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                         refused,
                         phones: &trusted_phones,
                         texted: Some(PhoneChoice { id: body.phone_number.id, reason: texted_reason }),
+                        receipt: receipt.as_ref(),
                         apple_default,
                         texts,
                         switch_refused: switch_refused.as_ref().map(|(id, reason)| SwitchRefused { id: *id, reason }),
@@ -917,8 +1121,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                         // The code went to a phone the user does not have. A new text, so its own
                         // count of refusals.
                         TfaAnswer::TextPhone(id) => match _self.send_sms_2fa_to_devices(id).await {
-                            Ok(state) => {
+                            Ok((state, sent)) => {
                                 texted_reason = PhoneReason::UserSwitch;
+                                receipt = Some(sent);
                                 refused = 0;
                                 texts += 1;
                                 state
@@ -1455,7 +1660,8 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         return Ok(LoginState::Needs2FAVerification);
     }
 
-    pub async fn send_sms_2fa_to_devices(&self, phone_id: u32) -> Result<LoginState, crate::Error> {
+    /// Texts the code to `phone_id`, with what Apple's acceptance said about the text.
+    pub async fn send_sms_2fa_to_devices(&self, phone_id: u32) -> Result<(LoginState, SmsSendReceipt), crate::Error> {
         let headers = self.build_2fa_headers(true);
 
 
@@ -1481,8 +1687,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             error!("send_sms_2fa_to_devices(phone_id={}) failed: {}", phone_id, apple_error_summary(status.as_u16(), &body));
             return Err(sms_send_error(status.as_u16(), &body));
         }
+        let receipt = read_send_receipt(res, RECEIPT_BODY_TIMEOUT).await;
 
-        return Ok(LoginState::NeedsSMS2FAVerification(body));
+        return Ok((LoginState::NeedsSMS2FAVerification(body), receipt));
     }
 
     pub async fn get_auth_extras(&self) -> Result<AuthenticationExtras, Error> {
@@ -1511,6 +1718,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             // Apple has texted its own choice of phone. Its reply does not say which, so this is the
             // same pick as a send of our own would make, Apple's default first.
             let phone = default_phone(&new_state).expect("trusted phones checked non-empty above");
+            new_state.sent_receipt = Some(SmsSendReceipt::from_reply(status, &String::from_utf8_lossy(&resp)));
             new_state.new_state = Some(LoginState::NeedsSMS2FAVerification(VerifyBody {
                 phone_number: PhoneNumber {
                     id: phone.id
