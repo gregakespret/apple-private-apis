@@ -40,6 +40,8 @@ pub enum Error {
     HardwareKeyError,
     /// Apple refused to text the two-factor code. `message` is Apple's own
     /// wording when the response carried one, so it is safe to show the user.
+    /// `code` is Apple's own reason (-28248, say), which `status` does not pin
+    /// down; `None` when the response named none.
     #[error("{message}")]
-    SmsSendFailed { status: u16, message: String },
+    SmsSendFailed { status: u16, code: Option<i64>, message: String },
 }

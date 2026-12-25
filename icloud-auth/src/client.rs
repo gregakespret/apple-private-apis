@@ -398,13 +398,15 @@ fn service_errors(v: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
 /// same shape is unconfirmed until the error log below captures a real refusal; any other body
 /// gets fixed text that still names the step, never the generic "could not reach Apple".
 fn sms_send_error(status: u16, body: &str) -> Error {
-    let apple_message = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|v| {
-        let first = service_errors(&v)?.first()?;
-        let text = first.get("message").or(first.get("title"))?.as_str()?.trim();
+    let reply = serde_json::from_str::<serde_json::Value>(body).ok();
+    let first = reply.as_ref().and_then(service_errors).and_then(|errors| errors.first());
+    let apple_message = first.and_then(|e| {
+        let text = e.get("message").or(e.get("title"))?.as_str()?.trim();
         (!text.is_empty()).then(|| text.to_string())
     });
     Error::SmsSendFailed {
         status,
+        code: first.and_then(|e| e.get("code")?.as_str()?.trim().parse().ok()),
         message: apple_message
             .unwrap_or_else(|| "Apple would not send the verification code to your phone".to_string()),
     }
@@ -508,6 +510,23 @@ mod sms_send_error_tests {
         assert_eq!(sms_send_error(423, body).to_string(), "Too many verification codes have been sent.");
         let snake = r#"{"service_errors":[{"code":"-1","title":"Not allowed"}]}"#;
         assert_eq!(sms_send_error(400, snake).to_string(), "Not allowed");
+    }
+
+    // The status alone does not say why Apple refused: production saw -28248 on a 500 for a number
+    // it would not text, and a caller that only had the 500 reported an Apple outage.
+    #[test]
+    fn keeps_apples_code() {
+        let code = |status, body: &str| match sms_send_error(status, body) {
+            Error::SmsSendFailed { code, .. } => code,
+            e => panic!("{e:?}"),
+        };
+        let refused = r#"{"serviceErrors":[{"code":"-28248","title":"Verification Failed","message":"Verification codes can’t be sent to this phone number at this time. Please try again later."}]}"#;
+        assert_eq!(code(500, refused), Some(-28248));
+        // Kept without a message too: the text falls back, the reason must not.
+        assert_eq!(code(500, r#"{"serviceErrors":[{"code":"-28248"}]}"#), Some(-28248));
+        for body in ["<html>Bad Gateway</html>", "", r#"{"serviceErrors":[]}"#, r#"{"serviceErrors":[{"code":"oops"}]}"#] {
+            assert_eq!(code(500, body), None, "{body}");
+        }
     }
 
     // An HTML error page or an empty list still has to say which step failed, not leak the body.
