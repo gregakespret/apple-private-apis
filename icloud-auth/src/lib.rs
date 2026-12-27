@@ -18,8 +18,9 @@ pub enum Error {
     HappyBirthdayError,
     #[error("Bad 2fa code.")]
     Bad2faCode,
-    /// Apple refused an SMS code but will take another for the same text (-21669). `login`
-    /// answers it by asking the prompt again, so only a direct caller of `verify_sms_2fa` sees it.
+    /// Apple refused a code but will take another for the same text or popup (-21669). `login`
+    /// answers it by asking the prompt again, so only a direct caller of `verify_sms_2fa` or
+    /// `verify_2fa` sees it.
     #[error("Incorrect verification code.")]
     IncorrectCode,
     #[error("{1} ({0})")]

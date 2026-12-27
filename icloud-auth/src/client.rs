@@ -412,6 +412,72 @@ fn sms_send_error(status: u16, body: &str) -> Error {
     }
 }
 
+/// Whether the sign-in can go on with the code in the popup on the account's Apple devices, after
+/// `PUT /auth/verify/phone` failed with `e`. Two answers mean Apple will not text this number: a
+/// 423, and -28248, which comes on a 500. Any other failure may be Apple's endpoint being down, so
+/// it stays an error. `has_devices` is false for an account Apple says has no trusted device: it
+/// has no popup to read a code from.
+fn device_code_can_replace_text(e: &Error, has_devices: bool) -> bool {
+    has_devices && matches!(e, Error::SmsSendFailed { status: 423, .. } | Error::SmsSendFailed { code: Some(-28248), .. })
+}
+
+#[cfg(test)]
+mod device_code_can_replace_text_tests {
+    use super::*;
+
+    const REFUSED: &str = r#"{"serviceErrors":[{"code":"-24056","message":"This phone number cannot be used at this time."}]}"#;
+
+    // Users whose number Apple would not text had no way past this step, though the popup on
+    // their iPhone held a code.
+    #[test]
+    fn a_number_apple_will_not_text_falls_back_to_the_popup() {
+        assert!(device_code_can_replace_text(&sms_send_error(423, REFUSED), true));
+        assert!(device_code_can_replace_text(&sms_send_error(500, r#"{"serviceErrors":[{"code":"-28248"}]}"#), true));
+    }
+
+    // Asking for a popup code here would strand the user on a code that never comes; the refusal
+    // tells them what happened.
+    #[test]
+    fn an_account_without_trusted_devices_keeps_the_refusal() {
+        assert!(!device_code_can_replace_text(&sms_send_error(423, REFUSED), false));
+    }
+
+    // An outage must still reach the caller as one, or nothing alerts on it.
+    #[test]
+    fn other_failures_stay_errors() {
+        for e in [sms_send_error(500, "<html>"), sms_send_error(400, r#"{"serviceErrors":[{"code":"-1"}]}"#), Error::AuthSrp] {
+            assert!(!device_code_can_replace_text(&e, true), "{e:?}");
+        }
+    }
+}
+
+/// `verify_2fa`'s error for a reply Apple refused: a wrong code (-21669, the same reason as for a
+/// texted one) can be typed again, anything else passes on as it is.
+fn device_code_error(e: Error) -> Error {
+    match e {
+        Error::AuthSrpWithMessage(-21669, _) => Error::IncorrectCode,
+        e => e,
+    }
+}
+
+#[cfg(test)]
+mod device_code_error_tests {
+    use super::*;
+
+    // Starting over sends a new popup and makes the user type the password again, over a typo.
+    #[test]
+    fn a_wrong_code_can_be_typed_again() {
+        assert!(matches!(device_code_error(Error::AuthSrpWithMessage(-21669, "Incorrect".into())), Error::IncorrectCode));
+    }
+
+    // A locked account or an outage is not the user's typing.
+    #[test]
+    fn any_other_reason_is_kept() {
+        assert!(matches!(device_code_error(Error::AuthSrpWithMessage(-20209, "Locked".into())), Error::AuthSrpWithMessage(-20209, _)));
+        assert!(matches!(device_code_error(Error::AuthSrp), Error::AuthSrp));
+    }
+}
+
 /// The `securityCode` flags with which Apple takes no more codes for the text it sent.
 const SECURITY_CODE_STOP_FLAGS: [&str; 3] = ["tooManyCodesValidated", "securityCodeLocked", "securityCodeCooldown"];
 
@@ -662,13 +728,15 @@ mod sms_send_receipt_tests {
 /// What the login tells the 2FA prompt when it asks for a code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TfaPrompt<'a> {
-    /// How many codes Apple has refused for this text. Above 0 the ask is a retype: nothing new
-    /// was sent, and the code already in the user's messages is still the one to enter.
+    /// How many codes Apple has refused for this text or popup. Above 0 the ask is a retype:
+    /// nothing new was sent, and the code the user already has is still the one to enter.
     pub refused: u32,
     /// The account's trusted phones (masked numbers and ids), empty when they could not be read.
     /// Any of them can be the answer to `TfaAnswer::TextPhone`.
     pub phones: &'a [TrustedPhoneNumber],
-    /// The phone the code was texted to and why, `None` when no text was sent.
+    /// The phone the code was texted to and why. `None` when no text was sent: the code to ask for
+    /// is then the one in the sign-in popup on the account's Apple devices, which is a different
+    /// code from a texted one.
     pub texted: Option<PhoneChoice>,
     /// What Apple's reply said about that text, `None` when no text was sent.
     pub receipt: Option<&'a SmsSendReceipt>,
@@ -1047,21 +1115,29 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                 // LoginState::NeedsDevice2FA => response = _self.send_2fa_to_devices().await?,
                 LoginState::Needs2FAVerification => {
                     let prompt = TfaPrompt {
-                        refused: 0, phones: &[], texted: None, receipt: None, apple_default: None, texts,
+                        refused, phones: &[], texted: None, receipt: None, apple_default: None, texts,
                         switch_refused: None,
                     };
                     response = match tfa_closure(prompt).ok_or(Error::Bad2faCode)? {
-                        TfaAnswer::Code(code) => _self.verify_2fa(code).await?,
+                        TfaAnswer::Code(code) => match _self.verify_2fa(code).await {
+                            // Ask again for the same popup's code, as for a text below.
+                            Err(Error::IncorrectCode) => {
+                                refused += 1;
+                                LoginState::Needs2FAVerification
+                            }
+                            verified => verified?,
+                        },
                         // No text was sent on this path and the prompt was offered no phones, so
                         // there is nothing to switch from.
                         TfaAnswer::TextPhone(_) => return Err(Error::Bad2faCode),
                     }
                 }
-                LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA => {
+                pending @ (LoginState::NeedsSMS2FA | LoginState::NeedsDevice2FA) => {
                     // A new text, so nothing has been refused for it yet.
                     refused = 0;
                     switch_refused = None;
-                    _self.send_2fa_to_devices().await?;
+                    // The popup's code: the way on if Apple then refuses to text one.
+                    let device_code = _self.send_2fa_to_devices().await?;
                     // Phone ids are per account, not a fixed 1: an account whose trusted number was
                     // replaced has only higher ids, and Apple rejects the send for every attempt.
                     let extras = _self.get_auth_extras().await;
@@ -1077,17 +1153,26 @@ impl<T: AnisetteProvider> AppleAccount<T> {
                         Ok(AuthenticationExtras { new_state: Some(state), sent_receipt, .. }) => {
                             texted_reason = PhoneReason::AppleSent;
                             receipt = sent_receipt;
+                            texts += 1;
                             state
                         }
                         extras => {
                             let choice = sms_phone_id(extras.as_ref())?;
-                            texted_reason = choice.reason;
-                            let (state, sent) = _self.send_sms_2fa_to_devices(choice.id).await?;
-                            receipt = Some(sent);
-                            state
+                            match _self.send_sms_2fa_to_devices(choice.id).await {
+                                Ok((state, sent)) => {
+                                    texted_reason = choice.reason;
+                                    receipt = Some(sent);
+                                    texts += 1;
+                                    state
+                                }
+                                Err(e) if device_code_can_replace_text(&e, matches!(pending, LoginState::NeedsDevice2FA)) => {
+                                    warn!("Apple will not text the code ({e}); asking for the code on the user's devices instead");
+                                    device_code
+                                }
+                                Err(e) => return Err(e),
+                            }
                         }
                     };
-                    texts += 1;
                 }
                 LoginState::NeedsSMS2FAVerification(body) => {
                     let prompt = TfaPrompt {
@@ -1781,7 +1866,9 @@ impl<T: AnisetteProvider> AppleAccount<T> {
             .headers(headers.await?)
             .header(
                 HeaderName::from_str("security-code").unwrap(),
-                HeaderValue::from_str(&code).unwrap(),
+                // The code is whatever the user typed. A character no header can carry is a wrong
+                // code, not a reason to panic.
+                HeaderValue::from_str(&code).map_err(|_| Error::IncorrectCode)?,
             )
             .send().await?;
 
@@ -1790,7 +1877,7 @@ impl<T: AnisetteProvider> AppleAccount<T> {
         let res: plist::Dictionary =
             plist::from_bytes(res.text().await?.as_bytes())?;
 
-        Self::check_error("validate", &res)?;
+        Self::check_error("validate", &res).map_err(device_code_error)?;
 
         // this endpoint is stupid
         // in the SMS 2fa endpoint, all tokens have format ID:TOKEN:DURATION:EXP (MS SINCE EPOCH)
